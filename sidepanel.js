@@ -1,5 +1,5 @@
 // ============================================================
-// Google Ads & GA4 Tracker v2.1 - Side Panel UI
+// Google Ads & GA4 Tracker v2.3 - Side Panel UI
 // Persistent sidebar with tab-aware auto-refresh
 // ============================================================
 
@@ -246,6 +246,14 @@ function renderEventCard(ev, index) {
     }
   }
 
+  // Duplicate badge — check if any warnings mention "DUPLICATA"
+  const hasDuplicate = (ev.warnings && ev.warnings.some(w => w.includes('DUPLICATA'))) ||
+    (ev.ga4Events && ev.ga4Events.some(ge => ge.warnings && ge.warnings.some(w => w.includes('DUPLICATA'))));
+  const duplicateBadge = hasDuplicate ? '<span class="event-type-badge badge-duplicate">DUP</span>' : '';
+
+  // Shopify Web Pixel badge
+  const webPixelBadge = ev.shopifyWebPixel ? '<span class="event-type-badge badge-webpixel">WEB PIXEL</span>' : '';
+
   return `
     <div class="event-card" data-index="${index}">
       <div class="event-header">
@@ -253,6 +261,8 @@ function renderEventCard(ev, index) {
         ${transportBadge}
         ${tidBadge}
         ${ev.sandbox ? '<span class="event-type-badge badge-sandbox">SANDBOX</span>' : ''}
+        ${webPixelBadge}
+        ${duplicateBadge}
         <span class="event-summary">${esc(summaryText)}</span>
         <span class="event-time">${time}</span>
         <span class="event-chevron">&#9654;</span>
@@ -422,8 +432,14 @@ function renderConsentDetail(consent) {
       <div class="section-title info">&#128274; Consent Mode Detail</div>`;
 
   if (consent.gcd) {
+    // Detect consent mismatch for visual highlight
+    const adStorageOk = consent.gcd.ad_storage && (consent.gcd.ad_storage.state === 'granted' || consent.gcd.ad_storage.state === 'not_required');
+    const adPersDenied = consent.gcd.ad_personalization && consent.gcd.ad_personalization.state === 'denied';
+    const hasMismatch = adStorageOk && adPersDenied;
+
     html += `<div class="consent-grid">`;
     for (const [key, val] of Object.entries(consent.gcd)) {
+      if (typeof val !== 'object' || !val.state) continue;
       let stateClass = 'default';
       const st = val.state;
       if (st === 'granted') stateClass = 'granted';
@@ -433,11 +449,19 @@ function renderConsentDetail(consent) {
       const stateLabel = st === 'not_required' ? 'granted*' : st;
       const sourceLabel = val.source || '';
 
+      // Highlight mismatch on ad_personalization
+      const mismatchStyle = (hasMismatch && key === 'ad_personalization')
+        ? 'border: 1px solid var(--red); background: rgba(229,57,53,0.1);'
+        : '';
+
       html += `
-        <div class="consent-item">
-          <span class="consent-key">${esc(key)}</span>
+        <div class="consent-item" style="${mismatchStyle}">
+          <span class="consent-key">${esc(key)}${hasMismatch && key === 'ad_personalization' ? ' &#9888;' : ''}</span>
           <span class="consent-val ${stateClass}">${esc(stateLabel)}</span>
           <span style="font-size:8px; color:var(--text-dim);">${esc(sourceLabel)}</span>
+          ${hasMismatch && key === 'ad_personalization'
+            ? '<span style="font-size:7px; color:var(--red); display:block; margin-top:1px;">CMP mapping?</span>'
+            : ''}
         </div>`;
     }
     html += `</div>`;

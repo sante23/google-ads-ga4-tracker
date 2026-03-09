@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Google Ads & GA4 Tracker",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Monitor Google Ads Conversions, Remarketing & GA4 events with deep parameter analysis. Works in Shopify sandbox. Side panel UI.",
   "minimum_chrome_version": "114",
   "permissions": [
@@ -9,7 +9,8 @@
     "storage",
     "activeTab",
     "tabs",
-    "sidePanel"
+    "sidePanel",
+    "webNavigation"
   ],
   "host_permissions": [
     "<all_urls>"

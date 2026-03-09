@@ -1,5 +1,5 @@
 // ============================================================
-// Google Ads & GA4 Tracker v2.2 - Background Service Worker
+// Google Ads & GA4 Tracker v2.3 - Background Service Worker
 // Deep parameter analysis, recording mode, POST body parsing
 // ============================================================
 
@@ -13,7 +13,7 @@ const pendingBodies = {}; // requestId -> body string (for GA4 POST batched even
 
 function getTabState(tabId) {
   if (!tabData[tabId]) {
-    tabData[tabId] = { events: [], recording: false };
+    tabData[tabId] = { events: [], recording: false, pageViewTracker: {} };
   }
   return tabData[tabId];
 }
@@ -758,7 +758,11 @@ function analyzeGA4Event(eventName, params) {
       if (!products.length) {
         event.warnings.push('Nessun prodotto nel begin_checkout — consigliato items[] per analisi funnel');
       }
+      if (value && parseFloat(value) > 0) {
+        event.good.push(`Valore checkout: ${value} ${currency || ''}`);
+      }
       event.info.push('Evento begin_checkout — inizio flusso checkout');
+      event._checkoutStep = 'begin_checkout';
       break;
     }
     case 'view_item': {
@@ -779,11 +783,19 @@ function analyzeGA4Event(eventName, params) {
       break;
     }
     case 'add_payment_info': {
+      const paymentType = params.get('ep.payment_type');
+      if (paymentType) { event.params.payment_type = paymentType; event.info.push(`Metodo pagamento: ${paymentType}`); }
+      if (value && parseFloat(value) > 0) event.good.push(`Valore: ${value} ${currency || ''}`);
       event.info.push('Evento add_payment_info — step avanzato nel funnel checkout');
+      event._checkoutStep = 'add_payment_info';
       break;
     }
     case 'add_shipping_info': {
+      const shippingTier = params.get('ep.shipping_tier');
+      if (shippingTier) { event.params.shipping_tier = shippingTier; event.info.push(`Metodo spedizione: ${shippingTier}`); }
+      if (value && parseFloat(value) > 0) event.good.push(`Valore: ${value} ${currency || ''}`);
       event.info.push('Evento add_shipping_info — informazioni spedizione aggiunte');
+      event._checkoutStep = 'add_shipping_info';
       break;
     }
     case 'page_view': {
@@ -792,6 +804,9 @@ function analyzeGA4Event(eventName, params) {
       if (pageTitle) event.params.page_title = pageTitle;
       if (pageLocation) event.params.page_location = pageLocation;
       event.info.push('Page view standard GA4');
+      // Duplicate detection flag — will be checked after adding to events
+      event._pageLocation = pageLocation || '';
+      event._isDuplicateCandidate = true;
       break;
     }
     case 'scroll': {
@@ -882,6 +897,46 @@ function parseConsentParams(params, analysis) {
     analysis.consent.gcd = decodeGcd(gcd);
     // Refine with gcs data
     refineConsentWithGcs(analysis.consent);
+
+    // --- Consent mismatch diagnostics ---
+    const gcdData = analysis.consent.gcd;
+    if (gcdData) {
+      // Detect CMP mapping issue: ad_storage/ad_user_data granted but ad_personalization denied
+      const adStorageOk = gcdData.ad_storage && (gcdData.ad_storage.state === 'granted' || gcdData.ad_storage.state === 'not_required');
+      const adUserDataOk = gcdData.ad_user_data && (gcdData.ad_user_data.state === 'granted' || gcdData.ad_user_data.state === 'not_required');
+      const adPersDenied = gcdData.ad_personalization && gcdData.ad_personalization.state === 'denied';
+
+      if (adStorageOk && adUserDataOk && adPersDenied) {
+        analysis.warnings.push(
+          'ad_personalization=denied ma ad_storage e ad_user_data sono granted — ' +
+          'Probabile errore di mappatura CMP → Google Consent Mode. Il cookie del CMP potrebbe dire "granted" ' +
+          'ma il comando gtag(\'consent\',\'update\',{...}) probabilmente non include ad_personalization:\'granted\'. ' +
+          'Verifica la configurazione del CMP (es. iubenda/Cookiebot) e assicurati che mappi correttamente ad_personalization.'
+        );
+      }
+
+      // Detect all denied — likely consent not configured or user denied everything
+      const allDenied = ['ad_storage', 'analytics_storage', 'ad_user_data', 'ad_personalization'].every(
+        k => gcdData[k] && gcdData[k].state === 'denied'
+      );
+      if (allDenied) {
+        analysis.warnings.push(
+          'Tutti i consensi ads/analytics sono denied — tracking fortemente limitato. ' +
+          'Se l\'utente ha accettato i cookie, verifica che il CMP invii correttamente il consent update a Google.'
+        );
+      }
+
+      // Detect default consent not updated (all source='default (not set)')
+      const allDefault = ['ad_storage', 'analytics_storage', 'ad_user_data', 'ad_personalization'].every(
+        k => gcdData[k] && gcdData[k].source === 'default (not set)'
+      );
+      if (allDefault && !allDenied) {
+        analysis.info.push(
+          'Tutti i consensi hanno source "default" — il CMP potrebbe non aver ancora inviato il consent update ' +
+          'al momento del firing del tag. Verifica il timing del consent update vs il firing dei tag.'
+        );
+      }
+    }
   }
 
   if (dma) {
@@ -1016,6 +1071,107 @@ chrome.webRequest.onCompleted.addListener(
 
     if (!analysis) return;
 
+    // --- Duplicate conversion detection (Google Ads) ---
+    if (eventType === 'gads_conversion' && analysis.summary) {
+      const convKey = `${analysis.summary.conversion_id || ''}/${analysis.summary.label || ''}`;
+      const prevConversions = state.events.filter(e =>
+        e.type === 'Google Ads Conversion' &&
+        e.summary &&
+        `${e.summary.conversion_id || ''}/${e.summary.label || ''}` === convKey
+      );
+      if (prevConversions.length > 0) {
+        const hasOrderId = analysis.params.transaction_id && analysis.params.transaction_id !== '(not set)';
+        if (hasOrderId) {
+          // Check if same order ID
+          const sameOrderId = prevConversions.some(e =>
+            e.params.transaction_id === analysis.params.transaction_id
+          );
+          if (sameOrderId) {
+            analysis.warnings.push(
+              `CONVERSIONE DUPLICATA (#${prevConversions.length + 1}) con stesso conversion ID e stesso order_id=${analysis.params.transaction_id}. ` +
+              'Google deduplicherà grazie al transaction ID, ma indica un problema di firing multiplo del tag.'
+            );
+          }
+        } else {
+          analysis.warnings.push(
+            `CONVERSIONE DUPLICATA (#${prevConversions.length + 1}) con stesso conversion ID/label senza transaction ID. ` +
+            'RISCHIO: senza order_id Google NON può deduplicare e conterà ogni hit come conversione separata!'
+          );
+        }
+      }
+    }
+
+    // --- Checkout funnel analysis ---
+    if (analysis.ga4Events) {
+      const CHECKOUT_FUNNEL = ['begin_checkout', 'add_shipping_info', 'add_payment_info', 'purchase'];
+      for (const ge of analysis.ga4Events) {
+        if (ge._checkoutStep || ge.name === 'purchase') {
+          const currentStep = ge._checkoutStep || ge.name;
+          const currentIdx = CHECKOUT_FUNNEL.indexOf(currentStep);
+
+          // Check what checkout steps we've already seen
+          const seenSteps = new Set();
+          for (const prevEvent of state.events) {
+            if (prevEvent.ga4Events) {
+              for (const prevGe of prevEvent.ga4Events) {
+                if (CHECKOUT_FUNNEL.includes(prevGe.name)) {
+                  seenSteps.add(prevGe.name);
+                }
+              }
+            }
+          }
+
+          // Warn about missing prior steps
+          if (currentIdx > 0) {
+            const missingSteps = [];
+            for (let i = 0; i < currentIdx; i++) {
+              if (!seenSteps.has(CHECKOUT_FUNNEL[i])) {
+                missingSteps.push(CHECKOUT_FUNNEL[i]);
+              }
+            }
+            if (missingSteps.length > 0) {
+              ge.warnings.push(
+                `Step checkout mancanti prima di ${currentStep}: ${missingSteps.join(', ')}. ` +
+                'Il funnel GA4 potrebbe risultare incompleto. Verifica che i tag per questi step siano configurati.'
+              );
+            } else {
+              ge.good.push(`Funnel checkout completo fino a ${currentStep} — tutti gli step precedenti rilevati`);
+            }
+          }
+          delete ge._checkoutStep;
+        }
+      }
+    }
+
+    // --- Duplicate page_view detection ---
+    if (analysis.ga4Events) {
+      for (const ge of analysis.ga4Events) {
+        if (ge._isDuplicateCandidate && ge._pageLocation) {
+          const pageUrl = ge._pageLocation;
+          const tid = analysis.summary ? analysis.summary.measurement_id || '' : '';
+          const trackerKey = `${tid}|${pageUrl}`;
+
+          if (!state.pageViewTracker) state.pageViewTracker = {};
+
+          if (state.pageViewTracker[trackerKey]) {
+            const prevTime = state.pageViewTracker[trackerKey].time;
+            const count = state.pageViewTracker[trackerKey].count + 1;
+            state.pageViewTracker[trackerKey] = { time: Date.now(), count };
+            ge.warnings.push(
+              `PAGEVIEW DUPLICATA (#${count}) per la stessa URL${tid ? ' e stesso Measurement ID (' + tid + ')' : ''}. ` +
+              `Prima page_view registrata ${Math.round((Date.now() - prevTime) / 1000)}s fa senza navigazione. ` +
+              'Possibili cause: tag page_view duplicato in GTM, più container GTM che sparano page_view, ' +
+              'o SPA che non gestisce correttamente la navigazione.'
+            );
+          } else {
+            state.pageViewTracker[trackerKey] = { time: Date.now(), count: 1 };
+          }
+          delete ge._isDuplicateCandidate;
+          delete ge._pageLocation;
+        }
+      }
+    }
+
     // --- Transport metadata ---
     analysis.transport = transport;
 
@@ -1041,7 +1197,21 @@ chrome.webRequest.onCompleted.addListener(
     analysis.requestType = type;
     if (isSandbox && !analysis.sandbox) {
       analysis.sandbox = true;
-      analysis.info.push('Richiesta da iframe (possibile sandbox Shopify)');
+      // Check if it's specifically Shopify checkout sandbox
+      if (initiator && (initiator.includes('shopify') || initiator.includes('checkout'))) {
+        analysis.info.push('Richiesta da sandbox Shopify Checkout (Web Pixel) — Tag Assistant non può vederla, ma il tracking funziona correttamente');
+      } else {
+        analysis.info.push('Richiesta da iframe (possibile sandbox Shopify)');
+      }
+    }
+
+    // Detect Shopify checkout context from URL
+    if (initiator && initiator.includes('web-pixel')) {
+      analysis.shopifyWebPixel = true;
+      if (!analysis.sandbox) {
+        analysis.sandbox = true;
+        analysis.info.push('Shopify Web Pixel rilevato — il tag spara dalla sandbox di Shopify');
+      }
     }
 
     state.events.push(analysis);
@@ -1049,6 +1219,17 @@ chrome.webRequest.onCompleted.addListener(
   },
   { urls: ['<all_urls>'] }
 );
+
+// --- Reset pageViewTracker on navigation ---
+chrome.webNavigation.onCommitted.addListener((details) => {
+  // Only reset for main frame navigations (not iframes)
+  if (details.frameId === 0 && details.tabId >= 0) {
+    const state = tabData[details.tabId];
+    if (state) {
+      state.pageViewTracker = {};
+    }
+  }
+});
 
 // --- Tab cleanup ---
 chrome.tabs.onRemoved.addListener((tabId) => {
